@@ -26,6 +26,20 @@ try:
 except Exception:
     pass
 
+# PyWinRT（winrt-*）：winsdk 在 Python 3.13 上装不上（编译失败），媒体会话改走这套。
+# 它自带 PyInstaller hook（winrt/__pyinstaller/hook-winrt.py），会把 _table.pywinrt
+# 和各命名空间一起收进来；这里再显式点名我们要用的三个，hook 万一没生效也不至于
+# 打出一个"读不到进度"的包（那正是 v1.1.9 的问题：歌词只能从 0 秒瞎猜）。
+try:
+    _wr = collect_all('winrt')
+    datas += _wr[0]; binaries += _wr[1]; hiddenimports += _wr[2]
+except Exception:
+    pass
+hiddenimports += ['winrt.windows.media.control',
+                  'winrt.windows.foundation',
+                  'winrt.windows.foundation.collections',
+                  'winrt.windows.storage.streams']
+
 # PyInstaller 会漏收 PySide6 自带的部分 MSVC 运行库（尤其 msvcp140_codecvt_ids.dll），
 # 缺了它们 Qt6Core.dll 会报 "DLL load failed ... 找不到指定的程序"。
 for _pkg in (PySide6, shiboken6):

@@ -8,6 +8,81 @@
 > 另：本文档尾部曾有一整块 2850 行被重复粘贴（v1.1.5 → v1.0.0 那几节出现两遍），
 > 2026-10-28 已删掉副本，行数 7838 → 4988。
 
+## v1.2.0 · 第六十二轮（2026-11-19：网易云歌词能跟上了 + 微调 0.1 秒一档）
+
+背景：主人报「QQ音乐 歌词跟不上，怎么调都没用」「关闭歌词显示那个按钮不工作」；
+装好网易云支持后又提「只有网易云快一点点」「微调能不能 0.1 秒一档」「切歌后那一页不跟着变」。
+
+### 1. ⭐ 根因：打包版根本没有 `winsdk`，读不到播放进度
+
+`winsdk` 在 Python 3.13 上编译装不上，`dist/大肥鱼桌宠/_internal` 里也没有它 →
+`smtc_available()` 恒为 False → `read_media_session()` 永远返回 None →
+退到 `read_music_window()`（只有窗口标题，没有 position / duration / has_timeline）→
+歌词进度只能靠 `_music_played` 从 0 秒累加，和真实播放位置无关。
+偏移只能整体平移、补不回来，所以「怎么调都没用」；顺带 ⏮⏸⏭ 三颗按钮也全失效。
+
+- 新增 `_smtc_manager_cls()`：先试 winsdk，再试 **PyWinRT**（`winrt.windows.media.control`），
+  `smtc_available` / `toggle_media_playpause` / `skip_media` / `read_media_session` 全走它。
+- `read_media_session` 用 `last_updated_time` 补上报延迟（两家播放器都是每秒推一次
+  position，直接当"现在"用会一顿一顿）。**只在 playing 时补**：暂停时 last_updated 停在
+  暂停那一刻，补上去会把进度凭空推走。
+- 窗口标题退路显式标 `has_timeline: False`；`merge_media_info` 的 key 列表补上它
+  （不然 SMTC 的值会被窗口退路覆盖）。
+- `requirements.txt` 按 Python 版本二选一（≤3.12 winsdk / ≥3.13 winrt-*）；
+  `桌宠.spec` 加 `collect_all('winrt')` + 显式 hiddenimports（winrt 自带 PyInstaller hook）。
+
+### 2. 歌词版本选错 + 制作名单混进歌词
+
+同一首歌两家库收的长度可能不同（《Out of touch - ZIK》网易云那份到 1:28 就断了、
+QQ音乐 到 1:46，而正在放的是 1:48 版）。老逻辑「先网易云、成功就不问 QQ音乐」→
+拿短的，后半段没词、时间轴越走越偏。改成 `fetch_lyrics(title, artist, duration)`
+两路都问、按末句时间跟 duration 的差挑最近的（差 ≤10 秒就直接用第一家，省一次请求）。
+另加 `_CREDIT_RE` 过滤 `[00:00.00] 歌手Vocalist : ZIK` 这类制作名单
+（不过滤的话放歌前 8 秒气泡里滚的全是作词作曲编曲）。
+
+### 3. 「按播放器时间对齐」以前是假的
+
+`set_lyric_anchor()` 只改 `_music_played`，而 `_lyric_position()` 优先用播放器报的进度，
+下一次轮询（0.8 秒）就把改动盖回去 → 点完像什么都没发生。改成算差值写进**这首歌的偏移**
+（上限 ±180 秒，试听片段/不同版本差十几二十秒是常事）。
+
+### 4. 单曲微调：写进配置、0.1 秒一档、切歌自动刷新
+
+- 微调按「歌名|歌手」存进 `cfg["lyric_nudges"]` 并立刻 `save_config()`，重启不丢；
+  清零会删掉那条，最多留 200 首。
+- `_current_song_key()`：`_lyric_key` 还没同步时用 `now_playing` 现场算 key ——
+  否则点微调记不到任何歌头上（实测 `lyric_nudges` 一直是 null 就是这个）。
+- 设置页拆成两张卡：「歌词对不上？（所有歌通用）」只放档位；
+  「《歌名》对不上？」放单曲微调（以前混在一张卡里，主人以为在调单曲，结果下一首也变了）。
+- 数字框用 `QLineEdit` 而不是 `QDoubleSpinBox`：spinbox 内部那个编辑框在深色主题下
+  数字**看不见**（QSS 的 `QDoubleSpinBox QLineEdit` 选择器、palette 的 Text/Base 都试过，
+  无效）。旁边配 `− 0.1` / `+ 0.1` 两颗按钮。
+- 每秒看一眼当前歌，变了就 `_rebuild_page("music")`（滚动位置保住），不用关窗口重开。
+
+### 5. 关闭「显示歌词内容」不生效
+
+`_paint_lyric_bubble` 压根不看 `music_lyrics`，关了照样把歌词画出来（主人以为按钮坏了）。
+现在关掉直接落到《歌名》，并清掉换句动画状态、立刻重绘。
+
+### 6. 网易云单独补 0.12 秒
+
+InfLink 上报的进度比真实播放位置略快（主人实测 0.1~0.15 秒），而 QQ音乐 自带准确的
+进度广播。`_lyric_auto_lag()` 只对网易云返回 0.12，QQ音乐 返回 0。
+（中途试过全局 0.35 → 主人说"所有歌都变慢了"；又试过全局 0.1 → 也偏多。最后按播放器分开。）
+
+### 7. 网易云要有歌词，得先让它能上报（InfLink-rs 插件）
+
+网易云 Win32 版不支持 SMTC（Lyricify 官方文档也这么写）。本机装法（已做）：
+
+1. `BetterNCMII.dll`（chromatic 1.3.4，x64）→ 复制到 `E:\CloudMusic\`，改名 `msimg32.dll`
+2. `InfLink-rs.plugin`（v3.4.0）→ `C:\betterncm\plugins\`
+3. 重启网易云
+
+装完它会往系统广播歌名 + position（每秒一次），桌宠零改动就能显示歌词。
+⚠️ 回滚：删掉 `E:\CloudMusic\msimg32.dll` 即可；网易云更新后可能失效，需重装。
+
+### 8. 版本 1.1.9 → 1.2.0
+
 ## v1.1.9 · 第六十一轮（2026-10-28：销售版 —— 关于页不再露出仓库地址）
 
 背景：主人「我是在售卖，不能让用户知道 github 上的项目」；随后补「仓库就开着，

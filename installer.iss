@@ -1,6 +1,6 @@
 ; 大肥鱼桌宠 · Windows 安装包脚本（Inno Setup 6）
-; 编译：ISCC.exe /DMyAppVersion=1.1.9 installer.iss
-; 产物：dist\大肥鱼桌宠-安装版-v1.1.9.exe
+; 编译：ISCC.exe /DMyAppVersion=1.2.0 installer.iss
+; 产物：dist\大肥鱼桌宠-安装版-v1.2.0.exe
 ;
 ; 2026-10-27 加：**检测旧版 → 问要不要先卸载 → 卸完装回原目录**。
 ; 主人的要求：「如果用户电脑上有旧版的桌宠，双击安装包后会给用户删除旧桌宠的选项，
@@ -216,6 +216,14 @@ begin
   DetectOldInstall();
   if not OldFound then
     Exit;
+
+  { 静默安装（/VERYSILENT）：屏幕上没人能点这个框，直接按"先卸旧版再装"走。
+    不加这一条的话，静默安装会卡在 MsgBox 上永远装不完（2026-11-19 打包时踩到）。 }
+  if WizardSilent then
+  begin
+    DoUninstallOld := True;
+    Exit;
+  end;
 
   R := MsgBox('检测到你电脑上已经装了旧版桌宠：' + #13#10#13#10 +
               '    版本：' + OldVer + #13#10 +

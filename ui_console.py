@@ -28,7 +28,8 @@ from PySide6.QtGui import (QColor, QCursor, QDrag, QFont, QIcon, QImage, QPainte
                            QPainterPath, QPen, QPixmap, QRegion, QWheelEvent)
 from PySide6.QtWidgets import (QAbstractButton, QAbstractScrollArea,
                                QAbstractSlider, QApplication, QButtonGroup,
-                               QColorDialog, QComboBox, QDialog, QFileDialog, QFrame,
+                               QColorDialog, QComboBox, QDialog,
+                               QFileDialog, QFrame,
                                QGridLayout, QHBoxLayout, QInputDialog, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit, QPushButton,
                                QScrollArea, QScrollBar,
@@ -55,7 +56,7 @@ except Exception:
 # 2026-10-27 主人让从 1.1.5 提到 1.1.6（第 41~51 轮这一大批改动）。
 # 2026-10-28 第 60 轮：打包版「重启桌宠」按钮真机炸了（cmd 命令拼错），修完提 1.1.8。
 # 2026-10-28 第 61 轮：销售版（关于页去掉「项目主页 / 反馈提需求」两个按钮）→ 1.1.9。
-APP_VERSION = "1.1.9"
+APP_VERSION = "1.2.0"
 
 # 最小化动画时长（毫秒）：照着 Windows 那套"往任务栏收"的感觉来
 MINIMIZE_ANIM_MS = 190
@@ -2953,6 +2954,22 @@ class ConsoleWindow(QWidget):
     # ---------------- 音乐与歌词 ----------------
     def _page_music(self, page):
         pet = self.pet
+        # 切歌时这一页要跟着变（卡片标题里的歌名、"这一首的微调"的数字都是当前这首的）。
+        # 以前只能关掉设置窗口再重开才更新 —— 主人 2026-11-19 嫌麻烦，这里挂个每秒
+        # 看一眼的计时器，发现换歌就整页重建（滚动位置会保住，见 _rebuild_page）。
+        try:
+            self._music_page_song = pet._current_song_key()
+        except Exception:
+            self._music_page_song = None
+        timer = getattr(self, "_music_page_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setInterval(1200)
+            timer.timeout.connect(self._music_page_tick)
+            self._music_page_timer = timer
+        if not timer.isActive():
+            timer.start()
+
         card = page.card("联动", "播放音乐时的联动", "nav.music")
         page.row(card, "放歌时看着", "QQ音乐 / 网易云 播放时联动",
                  Switch(pet.music_on, pet.set_music_link))
@@ -2962,19 +2979,89 @@ class ConsoleWindow(QWidget):
         page.hint(card, "网易云不报播放进度，所以只能显示歌名。")
         page.hint(card, "想看一眼在放什么：右键 →「看一眼在放什么」。")
 
-        card = page.card("歌词对不上？", "跟播放器显示的时间对齐最准", "page.clock")
-        page.combo(card, "歌词比音乐早还是晚", "不同步时先选择一档",
+        # ① 全局档位：所有歌一起吃。放在单独一张卡里，别和"只改这首"混在一起 ——
+        #    混着放的时候主人以为自己在调单曲，结果下一首也变了（2026-11-19 实际踩到）。
+        card = page.card("歌词对不上？（所有歌通用）", "跟播放器显示的时间对齐最准", "page.clock")
+        page.combo(card, "歌词比音乐早还是晚", "所有歌通用，先选一档",
                    [(off, label) for label, off
                     in (self.ctx.get("LYRIC_OFFSET_LEVELS") or [])],
                    pet.lyric_offset,
                    lambda off: self._run(pet.set_lyric_offset, off))
+
+        # ② 单曲微调：只改正在放的这一首，按「歌名|歌手」记住（写进配置）
+        song = ""
+        try:
+            song = (pet._current_song_key() or "").split("|")[0].strip()
+        except Exception:
+            song = ""
+        head = f"《{song}》对不上？" if song else "这一首对不上？"
+        card = page.card(head, "只改正在放的这一首，换歌自动回到默认", "page.clock")
+        # 0.1 秒一步：数字框 + 两颗 −/+ 按钮。
+        # ⚠️ 这里用 QLineEdit 而不是 QDoubleSpinBox —— spinbox 内部那个编辑框在深色主题下
+        # 数字**看不见**（QSS 的 QDoubleSpinBox QLineEdit 选择器、palette 的 Text/Base
+        # 都试过，2026-11-19 实测无效）。QLineEdit 的样式在设置里其它地方一直是好的。
+        def _nudge_text():
+            return f"{float(getattr(pet, '_lyric_nudge', 0.0) or 0.0):.1f}"
+
+        edit = QLineEdit(_nudge_text())
+        edit.setFixedWidth(58)
+        edit.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        def _apply_edit():
+            try:
+                v = float((edit.text() or "").replace("秒", "").strip() or 0.0)
+            except ValueError:
+                edit.setText(_nudge_text())
+                return
+            pet.nudge_lyric(v, True, quiet=True)
+
+        edit.editingFinished.connect(_apply_edit)
+
+        def _step_nudge(delta):
+            pet.nudge_lyric(delta, quiet=True)
+            edit.setText(_nudge_text())
+
+        holder = QWidget()
+        hline = QHBoxLayout(holder)
+        hline.setContentsMargins(0, 0, 0, 0)
+        hline.setSpacing(6)
+        hline.addWidget(edit)
+        unit = QLabel("秒")
+        unit.setObjectName("rowDesc")
+        hline.addWidget(unit)
+        for text, delta in (("− 0.1", -0.1), ("+ 0.1", 0.1)):
+            b = QPushButton(text)
+            b.setFixedHeight(32)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _=False, d=delta: _step_nudge(d))
+            hline.addWidget(b)
+        page.row(card, "这一首的微调", "0.1 秒一步；正数往前赶，负数往后压", holder)
+        # 差得多（不同版本 / 试听片段，实测能差十几二十秒）就点 5 秒这两个，
+        # 或者干脆用「按播放器时间对齐」——填播放器上那个数，一次就对上。
         page.buttons(card, [
             ("往前赶 0.5 秒", lambda: pet.nudge_lyric(0.5), None),
             ("往后压 0.5 秒", lambda: pet.nudge_lyric(-0.5), None),
+            ("往前赶 5 秒", lambda: pet.nudge_lyric(5.0), None),
+            ("往后压 5 秒", lambda: pet.nudge_lyric(-5.0), None),
+        ])
+        page.buttons(card, [
             ("按播放器时间对齐…",
              lambda: self._run(pet.align_lyric_dialog), "primary", "page.clock"),
-            ("清零", lambda: pet.nudge_lyric(0.0, True), None),
+            ("这一首清零", lambda: pet.nudge_lyric(0.0, True), None),
         ])
+        page.hint(card, "调完写进配置，重启也不丢；上面那张卡才是所有歌通用的。")
+
+    def _music_page_tick(self):
+        """放歌时切歌了：把「音乐和歌词」这一页重建一次（标题/数值跟着换）。"""
+        try:
+            if getattr(self, "_cur_page_key", "") != "music":
+                return
+            key = self.pet._current_song_key()
+        except Exception:
+            return
+        if key != getattr(self, "_music_page_song", None):
+            self._music_page_song = key
+            self._rebuild_page("music")
 
     # ---------------- 形象与外观 ----------------
     def _skin_seg_options(self):

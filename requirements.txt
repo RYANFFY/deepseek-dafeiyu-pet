@@ -1,3 +1,12 @@
 PySide6>=6.5
 requests
-winsdk>=1.0.0b10; sys_platform == "win32"
+# 读 Windows 媒体会话（SMTC）：QQ音乐 / 网易云的歌名 + 播放进度 + 播放/暂停/切歌。
+# 两套 API 完全一样，按 Python 版本二选一：
+#   ≤3.12 → winsdk（老包，已停更，3.13 上编译不过）
+#   ≥3.13 → PyWinRT（winrt-*，同一套 API 的新家）
+winsdk>=1.0.0b10; sys_platform == "win32" and python_version < "3.13"
+winrt-runtime>=4.0; sys_platform == "win32" and python_version >= "3.13"
+winrt-Windows.Foundation>=4.0; sys_platform == "win32" and python_version >= "3.13"
+winrt-Windows.Foundation.Collections>=4.0; sys_platform == "win32" and python_version >= "3.13"
+winrt-Windows.Media.Control>=4.0; sys_platform == "win32" and python_version >= "3.13"
+winrt-Windows.Storage.Streams>=4.0; sys_platform == "win32" and python_version >= "3.13"

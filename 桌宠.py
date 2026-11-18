@@ -23,7 +23,7 @@ import threading
 import time
 import wave
 from array import array
-from datetime import datetime
+from datetime import datetime, timezone
 
 def load_config():
     try:
@@ -649,6 +649,11 @@ LYRIC_OFFSET_LEVELS = [
     ("文字延后 1.0 秒", 1.0),
 ]
 LYRIC_OFFSET_DEFAULT = 0.2      # 默认让文字稍微等一下（实测文字容易抢在声音前头）
+# 只对网易云自动往后压一点：InfLink 报的进度比真实播放位置略快（主人实测 0.1~0.15 秒），
+# 而且它的歌词多是整句 LRC（一句唱好几秒），标早了整句都早、特别显眼。
+# QQ音乐 自带准确的进度广播（主人原话"QQ 有自己的原声歌词广播，很准确"），一分都不用补 ——
+# 全局补会把 QQ音乐 拖慢，所以按播放器分开（见 _lyric_auto_lag）。
+LYRIC_AUTO_LAG_NETEASE = 0.12
 LYRIC_ANIM_SEC = 0.15           # 歌词换句时的过渡动画时长（秒）
 LYRIC_ANIM_MS = 10              # 过渡期间用 100 帧/秒重绘（主时钟在休闲模式只有 25 帧，不够顺）
 BUBBLE_ANIM_SEC = 0.15          # 气泡自己变大/变小也用同样长的过渡（跟着 100 帧/秒的计时器走）
@@ -857,7 +862,7 @@ def defer_dialog(fn):
     return wrapper
 LYRIC_CACHE_PATH = os.path.join(USER_DIR, "lyrics_cache.json")
 LYRIC_CACHE_MAX = 300         # 歌词缓存最多留多少首
-LYRIC_CACHE_VERSION = 2       # 缓存格式版本：2 = 可能含逐字歌词（yrc）；旧缓存会自动重抓一次
+LYRIC_CACHE_VERSION = 3       # 缓存格式版本：3 = 按播放时长挑版本 + 过滤制作名单（旧缓存自动重抓）
 
 # 放歌时点它的回嘴（{song} 会替换成《歌名》——歌手）
 MUSIC_CLICK_LINES = [
@@ -3398,13 +3403,31 @@ def app_name_from_id(app_id):
     return text[:24]
 
 
+def _smtc_manager_cls():
+    """系统媒体会话管理器类；两种来源都没有就返回 None。
+
+    以前只认 winsdk，而 winsdk 在 Python 3.13 上**装不上**（编译失败）——
+    打包产物里也就没有它，于是整条媒体会话链静默失效：读不到播放进度，
+    歌词只能"从 0 秒自己数"，永远跟不上，播放/暂停/切歌按钮也全没反应。
+    PyWinRT（winrt-*）是同一套 API 的新家，3.13 有现成轮子，所以两个都试。
+    """
+    try:
+        from winsdk.windows.media.control import (
+            GlobalSystemMediaTransportControlsSessionManager as cls)
+        return cls
+    except Exception:
+        pass
+    try:
+        from winrt.windows.media.control import (
+            GlobalSystemMediaTransportControlsSessionManager as cls)
+        return cls
+    except Exception:
+        return None
+
+
 def smtc_available():
     """本机能不能读 Windows 媒体会话（读不了就走"看窗口标题"的退路）。"""
-    try:
-        import winsdk.windows.media.control     # noqa: F401
-        return True
-    except Exception:
-        return False
+    return _smtc_manager_cls() is not None
 
 
 def _music_session_of(manager):
@@ -3449,8 +3472,9 @@ def toggle_media_playpause():
     """
     try:
         import asyncio
-        from winsdk.windows.media.control import (
-            GlobalSystemMediaTransportControlsSessionManager as _Manager)
+        _Manager = _smtc_manager_cls()
+        if _Manager is None:
+            return False
     except Exception:
         return False
 
@@ -3478,8 +3502,9 @@ def skip_media(direction):
         return False
     try:
         import asyncio
-        from winsdk.windows.media.control import (
-            GlobalSystemMediaTransportControlsSessionManager as _Manager)
+        _Manager = _smtc_manager_cls()
+        if _Manager is None:
+            return False
     except Exception:
         return False
 
@@ -3505,8 +3530,9 @@ def read_media_session():
     """
     try:
         import asyncio
-        from winsdk.windows.media.control import (
-            GlobalSystemMediaTransportControlsSessionManager as _Manager)
+        _Manager = _smtc_manager_cls()
+        if _Manager is None:
+            return None
     except Exception:
         return None
 
@@ -3518,6 +3544,26 @@ def read_media_session():
         status = getattr(session.get_playback_info().playback_status, "name", "")
         props = await session.try_get_media_properties_async()
         line = session.get_timeline_properties()
+        playing = str(status).upper() == "PLAYING"
+        pos = float(line.position.total_seconds())
+        end = float(line.end_time.total_seconds())
+        # position 是"播放器最后一次上报时"的进度，**不是此刻的进度**：
+        # QQ音乐 大约一秒推一次，卡的时候几秒才推一次。直接拿它当"现在"用，
+        # 每次轮询都被拽回旧值 → 歌词一顿一顿、越听越偏（主人报的"跟不上"）。
+        # last_updated_time 就是那个"最后一次上报"的时刻，用它把滞后补回来。
+        # ⚠️ 只在播放中补：暂停时 last_updated 停在按暂停那一刻，补上去会把
+        # 进度凭空推到"暂停了多久之后"，那才是真的对不上。
+        try:
+            updated = line.last_updated_time
+            if playing and updated is not None and pos > 0:
+                lag = (datetime.now(timezone.utc) - updated).total_seconds()
+                # 播放器时钟离谱（负数 / 几分钟前）就别信这个补偿
+                if -1.0 < lag < 120.0:
+                    pos += max(0.0, lag)
+        except Exception:
+            pass
+        if end > 0:
+            pos = min(pos, end)
         return {
             "app": name,
             # 原始标识留着：万一还是没名字，气泡顶上能拿它当兜底（见 _app_label）
@@ -3525,13 +3571,12 @@ def read_media_session():
             "title": (props.title or "").strip(),
             "artist": (props.artist or "").strip(),
             "album": (props.album_title or "").strip(),
-            "playing": str(status).upper() == "PLAYING",
-            "position": float(line.position.total_seconds()),
-            "duration": float(line.end_time.total_seconds()),
+            "playing": playing,
+            "position": pos,
+            "duration": end,
             # 播放器到底报没报"时间轴"：网易云 position 和总时长恒为 0（实测），
             # 这种就只能显示歌名，别硬猜进度、也别去抓歌词了
-            "has_timeline": (float(line.position.total_seconds()) > 0.0
-                             or float(line.end_time.total_seconds()) > 0.0),
+            "has_timeline": pos > 0.0 or end > 0.0,
             "at": time.time(),
         }
 
@@ -3611,7 +3656,9 @@ def read_music_window():
             if song:
                 return {"app": app, "app_id": exe, "title": song, "artist": artist,
                         "album": "", "playing": True, "position": None,
-                        "duration": 0.0, "at": time.time(), "from_title": True}
+                        "duration": 0.0, "at": time.time(), "from_title": True,
+                        # 窗口标题里没有进度：老实标"没时间轴"，别让歌词按 0 秒瞎猜
+                        "has_timeline": False}
     except Exception:
         pass
     return None
@@ -3624,13 +3671,23 @@ def merge_media_info(info, fallback):
     if info is None:
         return fallback
     merged = dict(fallback)
-    for key in ("playing", "position", "duration", "at"):
+    for key in ("playing", "position", "duration", "at", "has_timeline"):
         if info.get(key) is not None:
             merged[key] = info[key]
     return merged
 
 
 _LRC_TAG = re.compile(r"\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]")
+
+# 歌词文件开头常有一串"制作名单"也带时间戳（[00:00.00] 歌手Vocalist : ZIK），
+# 不过滤的话放歌前 8 秒气泡里滚的全是作词作曲编曲，看着像歌词坏了。
+_CREDIT_RE = re.compile(
+    r"^\s*(?:歌手|作词|作曲|编曲|制作人|制作|混音|母带|监制|录音棚|录音师|录音|混缩|发行|"
+    r"出品|出品人|视觉|艺人统筹|制作公司|词|曲|词曲|和声|吉他|贝斯|鼓|打击乐|弦乐|钢琴|"
+    r"人声|编辑|企划|宣发|封面|设计|美术|摄影|制作助理|"
+    r"vocalist|vocal|lyrics|composed|arranged|produced|mixed|mastered|written|"
+    r"music|publisher|studio|executive|artist|producer|mixing|mastering|editor|"
+    r"guitar|bass|drum|piano|strings|chorus|design|photo)[^:：]{0,26}[:：]", re.I)
 
 
 def parse_lrc(text):
@@ -3643,6 +3700,8 @@ def parse_lrc(text):
         words = _LRC_TAG.sub("", raw).strip()
         if not words:
             continue
+        if _CREDIT_RE.match(words):
+            continue                    # 作词/作曲/制作人那一串名单，不是歌词
         for minute, second, frac in stamps:
             ms = int(frac) if frac else 0
             if len(frac) == 1:
@@ -3833,18 +3892,42 @@ def _qq_lyric(title, artist):
     return data2.get("lyric") or ""
 
 
-def fetch_lyrics(title, artist):
-    """联网找歌词：先网易云，再 QQ音乐；都找不到返回空串。"""
+def _lyric_span(text):
+    """这份歌词覆盖到第几秒（最后一句的时间戳）。"""
+    lines = parse_lrc(text)
+    return lines[-1][0] if lines else 0.0
+
+
+def fetch_lyrics(title, artist, duration=0.0):
+    """联网找歌词：网易云 + QQ音乐 两路都问，挑"和这首歌时长最贴"的那份。
+
+    只按"先网易云、失败才问 QQ音乐"的顺序取，会踩到**版本**问题：同一首歌在
+    两家库里可能收的是不同长度的版本（实测《Out of touch - ZIK》网易云那份
+    到 1:28 就断了，QQ音乐 那份到 1:46，而正在放的是 1:48 的版本）。拿到短的
+    那份，后面几句就永远不显示，而且时间轴越往后偏得越多。
+    所以：先问一家，跟 duration 对得上（差 10 秒内）就直接用；对不上再问另一家，
+    最后选末句时间最接近的那份。
+    """
     if not (title or "").strip():
         return ""
+    found = []
     for finder in (_netease_lyric, _qq_lyric):
         try:
             lrc = finder(title, artist)
-            if lrc and len(parse_lrc(lrc)) >= 3:
-                return lrc
         except Exception:
             continue
-    return ""
+        if not (lrc and len(parse_lrc(lrc)) >= 3):
+            continue
+        found.append(lrc)
+        span = _lyric_span(lrc)
+        # 时长对得上就不必再问下一家（省一次请求）；duration 不明时就按老顺序取第一个
+        if not duration or duration <= 20 or (span > 0 and abs(span - duration) <= 10.0):
+            return lrc
+    if not found:
+        return ""
+    if duration and duration > 20:
+        return min(found, key=lambda text: abs(_lyric_span(text) - duration))
+    return found[0]
 
 
 def load_lyric_cache():
@@ -4823,7 +4906,15 @@ class PetWindow(QWidget):
         self._press_on_lyric_btn = None  # 这一下按在按钮上（不是点桌宠），存的是哪一颗
         self._music_no_progress = False   # 这个播放器不报时间轴（网易云）→ 只显示歌名，不猜歌词
         self._lyric_nudge = 0.0          # 这首歌的歌词微调（秒，正数=歌词往前赶）
-        self._lyric_nudges = {}          # 歌 → 微调值（每首歌记住自己的）
+        # 歌 → 微调值（每首歌记住自己的）。**存进配置**，重启也还在 ——
+        # 一首歌的歌词时间轴标早了是它自己的毛病，调好一次就该一直好，
+        # 不能重启一次就忘（主人 2026-11-19 明确要求）。
+        self._lyric_nudges = {}
+        try:
+            for _k, _v in (self.cfg.get("lyric_nudges") or {}).items():
+                self._lyric_nudges[str(_k)] = float(_v)
+        except Exception:
+            self._lyric_nudges = {}
         self._lyric_shown = ""           # 现在气泡里显示的是哪一句
         self._lyric_prev = ""            # 上一句（换句动画用）
         self._lyric_anim_t = 0.0         # 换句动画进度（1 → 0）
@@ -5190,8 +5281,17 @@ class PetWindow(QWidget):
         """
         pos = (self._music_position()
                - float(getattr(self, "lyric_offset", 0.0))
-               + float(getattr(self, "_lyric_nudge", 0.0)))
+               + float(getattr(self, "_lyric_nudge", 0.0))
+               - self._lyric_auto_lag())
         return max(0.0, pos)
+
+    def _lyric_auto_lag(self):
+        """这个播放器要不要自动往后压一点（只有网易云要，QQ音乐 进度本来就准）。"""
+        info = self.now_playing or {}
+        tag = f"{info.get('app') or ''} {info.get('app_id') or ''}".lower()
+        if "网易云" in tag or "cloudmusic" in tag or "netease" in tag:
+            return LYRIC_AUTO_LAG_NETEASE
+        return 0.0
 
     def _lyric_progress(self):
         """当前这一句唱到几成了（0~1），用来做"唱到哪、字就变到哪"。"""
@@ -5369,7 +5469,10 @@ class PetWindow(QWidget):
         self._lyric_fetching = key
 
         def worker():
-            lrc = fetch_lyrics(info.get("title", ""), info.get("artist", ""))
+            # duration 一起带过去：两家歌词库可能收的是不同长度的版本，
+            # 拿"末句时间"跟它比对才知道哪份跟正在放的这版对得上
+            lrc = fetch_lyrics(info.get("title", ""), info.get("artist", ""),
+                               info.get("duration") or 0.0)
             self._lyric_queue.append((key, lrc))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -7429,7 +7532,12 @@ class PetWindow(QWidget):
         if who:
             head += f"—— {who}"
         # 对时：正数 = 文字延后（等一下声音）；不同输出设备（外放 / 蓝牙耳机）延迟不一样
-        cur, nxt = self._current_lyric_pair()
+        # 关掉「显示歌词内容」时这里**必须**直接给歌名：以前绘制不看这个开关，
+        # 关了照样把歌词画出来，主人以为那个按钮是坏的。
+        if self.music_lyrics:
+            cur, nxt = self._current_lyric_pair()
+        else:
+            cur, nxt = "", ""
         if not cur:
             # 还没找到歌词 / 用户关了歌词 → 就挂个「♪ 歌名」
             cur, nxt = self._song_label(), ""
@@ -7442,7 +7550,8 @@ class PetWindow(QWidget):
             self._lyric_layout_key = layout_key
             self._lyric_layout_cache = self._lyric_rows(head, cur, nxt, max_w, ink)
         rows, cur_lines, f_main, fm_m, n_head = self._lyric_layout_cache
-        real_lyric = bool(self._lyric_lines) and self._current_lyric_pair()[0] == cur
+        real_lyric = (bool(self.music_lyrics) and bool(self._lyric_lines)
+                      and self._current_lyric_pair()[0] == cur)
         # 换句时的过渡：新的一句淡入、旧的淡出并往上滑一点（不然"啪"一下太生硬）
         anim = max(0.0, min(1.0, getattr(self, "_lyric_anim_t", 0.0)))
         prev_text = getattr(self, "_lyric_prev", "")
@@ -9834,7 +9943,8 @@ class PetWindow(QWidget):
             a.setChecked(abs(self.lyric_offset - off) < 1e-6)
             a.triggered.connect(lambda _, o=off: self.set_lyric_offset(o))
         # 网易云不报播放进度，中途才开始看（或拖过进度条）就只能手动对一次；按歌记住
-        nud = music_menu.addMenu("这首歌对不上？微调" + self._lyric_nudge_label())
+        nud = music_menu.addMenu("这首歌的歌词对不上？微调（只改这首）"
+                                 + self._lyric_nudge_label())
         nud.addAction("歌词太慢，往前赶 0.5 秒", lambda: self.nudge_lyric(0.5))
         nud.addAction("歌词太慢，往前赶 2 秒", lambda: self.nudge_lyric(2.0))
         nud.addAction("歌词太快，往后压 0.5 秒", lambda: self.nudge_lyric(-0.5))
@@ -11692,9 +11802,16 @@ class PetWindow(QWidget):
         """歌词内容开关：关掉只挂个歌名，不再请求歌词。"""
         self.music_lyrics = bool(on)
         self.cfg["music_lyrics"] = bool(on)
+        # 关掉时把"正在显示哪一句 / 换句动画"清干净：不清的话气泡会一直停在
+        # 关掉那一刻的那句歌词上，看着就像这个开关根本没反应。
+        self._lyric_shown = ""
+        self._lyric_prev = ""
+        self._lyric_anim_t = 0.0
+        self._lyric_layout_key = None
         if on and self.now_playing and self._lyric_key and not self._lyric_lines \
                 and not self._lyric_fetching:
             self._start_lyric_fetch(self._lyric_key, self.now_playing)
+        self.update()
 
     def _lyric_offset_label(self):
         """菜单标题里显示当前对时（例如「（文字延后 0.2 秒）」）。"""
@@ -11725,11 +11842,11 @@ class PetWindow(QWidget):
         return f"（现在{'往前赶' if n > 0 else '往后压'} {abs(n):.1f} 秒）"
 
     def align_lyric_dialog(self):
-        """按播放器上显示的时间对一次表（网易云不报进度，这是最准的手动办法）。"""
+        """按播放器上显示的时间对一次表（差几秒、十几秒都靠它一次对齐）。"""
         cur = self._music_position()
         tip = (f"输入播放器上现在显示的进度（例如 1:35）。\n"
                f"桌宠现在算的是 {int(cur // 60)}:{int(cur % 60):02d}，"
-               f"填对了歌词立刻就对齐（这首歌会记住这个位置）。")
+               f"填播放器那个数就行，差多少都能一次对齐（这首歌会记住）。")
         with self._ui_guard():
             text, ok = QInputDialog.getText(
                 self, "按播放器的时间对齐歌词", tip, QLineEdit.EchoMode.Normal, "",
@@ -11742,27 +11859,97 @@ class PetWindow(QWidget):
             return
         self.set_lyric_anchor(secs)
 
-    def set_lyric_anchor(self, seconds):
-        """把"这首歌现在放到第几秒"设成指定值（网易云不给进度时的手动对表）。"""
-        self._music_played = max(0.0, float(seconds))
-        self._music_tick_at = time.time()
-        if self._lyric_key:
-            self._music_pos_memo[self._lyric_key] = self._music_played
-        self.update()
-        self.say(f"好，按 {int(self._music_played // 60)}:"
-                 f"{int(self._music_played % 60):02d} 对齐啦", seconds=3.2, again=True)
+    def _current_song_key(self):
+        """当前这首歌的 key（歌名|歌手）。
 
-    def nudge_lyric(self, delta, absolute=False):
-        """把歌词整体往前赶 / 往后压几秒（只影响这一首歌，按歌记住）。"""
+        `_lyric_key` 是轮询媒体会话时更新的，可能比 `now_playing` 慢半拍
+        （刚切歌 / 刚从暂停恢复）。这时候点微调，如果只认 `_lyric_key`，
+        微调就**存不到任何歌头上**，主人会以为"调了没反应、下一首还带着"
+        （2026-11-19 实测：config 里 lyric_nudges 是空的，就是这么来的）。
+        所以这里现场用 `now_playing` 补一个。
+        """
+        key = (getattr(self, "_lyric_key", "") or "").strip()
+        if key:
+            return key
+        info = self.now_playing or {}
+        title = (info.get("title") or "").strip()
+        if not title:
+            return ""
+        return f"{title}|{info.get('artist', '')}"
+
+    def set_lyric_anchor(self, seconds):
+        """把"这首歌现在演到第几秒"设成指定值（手动对表）。
+
+        ⚠️ 播放器报了进度时（QQ音乐），光改 `_music_played` **没用** ——
+        `_lyric_position()` 优先用播放器报的进度，下一次轮询就把改动盖回去，
+        于是"按播放器时间对齐"点完像什么都没发生（主人报的"选了对齐还是不同步"
+        就是这个）。所以这里算差值、写进**这首歌的偏移**里。
+        """
+        target = max(0.0, float(seconds))
+        cur = self._music_position()
+        delta = target - cur
+        nudge = float(getattr(self, "_lyric_nudge", 0.0)) + delta
+        self._lyric_nudge = max(-180.0, min(180.0, nudge))
+        key = self._current_song_key()
+        if key:
+            self._lyric_nudges[key] = self._lyric_nudge
+            self._lyric_key = self._lyric_key or key
+        # 播放器不报进度时走的是 `_music_played`，这条也顺手对齐
+        self._music_played = target
+        self._music_tick_at = time.time()
+        if key:
+            self._music_pos_memo[key] = target
+        self.update()
+        n = self._lyric_nudge
+        extra = "" if abs(n) < 0.5 else (
+            f"（这首歌{'往后压' if n < 0 else '往前赶'}了 {abs(n):.0f} 秒）")
+        self._save_lyric_nudges()
+        self.say(f"好，按 {int(target // 60)}:{int(target % 60):02d} 对齐啦{extra}",
+                 seconds=3.4, again=True)
+
+    def _save_lyric_nudges(self):
+        """把"每首歌的微调"写进配置并立刻落盘（重启也还在）。
+
+        只留真正调过的歌（|值| > 0.01），最多 200 首 —— 不然听几年下来
+        config.json 会攒成一坨没人看的数据。清零的那首会被顺手删掉。
+        """
+        try:
+            keep = {k: round(float(v), 2) for k, v in self._lyric_nudges.items()
+                    if abs(float(v)) > 0.01}
+        except Exception:
+            return
+        if len(keep) > 200:
+            for k in list(keep)[:-200]:
+                keep.pop(k, None)
+        self._lyric_nudges = keep
+        self.cfg["lyric_nudges"] = dict(keep)
+        self.save_config()          # 不等自动保存：调完这一下就该落盘
+
+    def nudge_lyric(self, delta, absolute=False, quiet=False):
+        """把歌词整体往前赶 / 往后压几秒（只影响这一首歌，按歌记住）。
+
+        quiet=True：不冒气泡（设置页那个 0.1 秒步进的数字框用，拖的时候别刷屏）。
+        """
         try:
             delta = float(delta)
         except (TypeError, ValueError):
             return
         base = delta if absolute else float(getattr(self, "_lyric_nudge", 0.0)) + delta
-        self._lyric_nudge = max(-20.0, min(20.0, base))
-        if self._lyric_key:
-            self._lyric_nudges[self._lyric_key] = self._lyric_nudge
+        # 上限放到 ±180 秒：试听片段 / 不同版本对齐时，差十几二十秒是常事
+        self._lyric_nudge = max(-180.0, min(180.0, base))
+        key = self._current_song_key()
+        if key:
+            self._lyric_nudges[key] = self._lyric_nudge
+            self._lyric_key = self._lyric_key or key
+            self._save_lyric_nudges()
         self.update()
+        if not key:
+            # 没在放歌时调的微调记不到任何一首歌头上，换歌就没了 —— 说清楚
+            if not quiet:
+                self.say("现在没在放歌，放起来再调这首歌的微调", seconds=3.0, again=True)
+            return
+        if quiet:
+            return
         n = self._lyric_nudge
         tip = "这首歌的歌词微调清零了" if abs(n) < 1e-6 else (
             f"歌词{'往前赶' if n > 0 else '往后压'}了 {abs(n):.1f} 秒")
