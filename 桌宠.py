@@ -23,7 +23,7 @@ import threading
 import time
 import wave
 from array import array
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 def load_config():
     try:
@@ -577,11 +577,55 @@ USAGE_PATH = os.path.join(USER_DIR, "usage.json")   # 今日已用账本
 USAGE_JUMP_LIMIT = 20.0   # 元：60 秒这种短间隔下，单次最多信这么多是用量
 USAGE_JUMP_RATE = 5.0     # 元/小时：间隔拉长时按这个放宽
 
-# 峰谷定价（每百万 token 单价，元）与时段规则取自
-# MeteorNOX/DeepSeek-Balance-Whale-Widget（MIT）
-BASE_PRICE = {"hit": 0.05, "miss": 1.5, "out": 4.5}    # 空闲时段
+# 峰谷定价（每百万 token 单价，元）取自 MeteorNOX/DeepSeek-Balance-Whale-Widget（MIT）；
+# 时段规则以 DeepSeek 官方为准：北京时间周一至周五（不含中国法定节假日）
+# 9:00-12:00、14:00-18:00 为高峰，其余时段（含周末、法定节假日全天）为空闲；
+# 空闲价 = 高峰价的一半（下面 BASE_PRICE 正好是 PRO_PRICE 的一半）。
+BASE_PRICE = {"hit": 0.05, "miss": 1.5, "out": 4.5}    # 空闲时段（高峰价的一半）
 PRO_PRICE = {"hit": 0.10, "miss": 3.0, "out": 9.0}     # 高峰时段
-WEEKEND_VALLEY_FROM = datetime(2026, 8, 23)            # 此后周末全天按谷价
+BEIJING_TZ = timezone(timedelta(hours=8))               # 中国无夏令时，固定 UTC+8
+
+# 中国法定节假日（国务院办公厅公布的放假日期，含调休放假；调休上班的周末仍按周末算谷价）。
+# 每年年底国务院公布下一年安排后在这里补上。数据来源：NateScarlet/holiday-cn（跟官方公布同步）
+CN_HOLIDAY_RANGES = (
+    # 2025
+    ("2025-01-01", "2025-01-01"),   # 元旦
+    ("2025-01-28", "2025-02-04"),   # 春节
+    ("2025-04-04", "2025-04-06"),   # 清明
+    ("2025-05-01", "2025-05-05"),   # 劳动节
+    ("2025-05-31", "2025-06-02"),   # 端午
+    ("2025-10-01", "2025-10-08"),   # 国庆、中秋
+    # 2026
+    ("2026-01-01", "2026-01-03"),   # 元旦
+    ("2026-02-15", "2026-02-23"),   # 春节
+    ("2026-04-04", "2026-04-06"),   # 清明
+    ("2026-05-01", "2026-05-05"),   # 劳动节
+    ("2026-06-19", "2026-06-21"),   # 端午
+    ("2026-09-25", "2026-09-27"),   # 中秋
+    ("2026-10-01", "2026-10-07"),   # 国庆
+    # 2027
+    ("2027-01-01", "2027-01-03"),   # 元旦
+    ("2027-02-05", "2027-02-13"),   # 春节
+    ("2027-04-03", "2027-04-05"),   # 清明
+    ("2027-05-01", "2027-05-05"),   # 劳动节
+    ("2027-06-09", "2027-06-09"),   # 端午
+    ("2027-09-15", "2027-09-15"),   # 中秋
+    ("2027-10-01", "2027-10-07"),   # 国庆
+)
+
+
+def _holiday_dates(ranges):
+    out = set()
+    for a, b in ranges:
+        d = date.fromisoformat(a)
+        end = date.fromisoformat(b)
+        while d <= end:
+            out.add(d)
+            d += timedelta(days=1)
+    return out
+
+
+CN_HOLIDAYS = _holiday_dates(CN_HOLIDAY_RANGES)
 
 # 音效（两套，取自上面那个项目；文件缺失时静默降级）
 SOUND_SETS = {
@@ -2714,10 +2758,16 @@ class SkinLibraryDialog(QDialog):
             self._refresh()
 
 
+def beijing_time(ts=None):
+    """把时间戳（不给就是现在）换成北京时间 —— 跟本机时区无关。"""
+    return datetime.fromtimestamp(time.time() if ts is None else ts, BEIJING_TZ)
+
+
 def is_peak(ts=None):
-    """高峰时段：工作日 9:00-12:00 与 14:00-18:00；周末（自 2026-08-23 起）全天谷价。"""
-    dt = datetime.fromtimestamp(ts if ts is not None else time.time())
-    if dt >= WEEKEND_VALLEY_FROM and dt.weekday() >= 5:
+    """高峰时段（一律按北京时间）：周一至周五、非中国法定节假日，
+    9:00-12:00 与 14:00-18:00。周末（含调休上班的周末）与法定节假日全天按空闲时段算。"""
+    dt = beijing_time(ts)
+    if dt.weekday() >= 5 or dt.date() in CN_HOLIDAYS:
         return False
     return 9 <= dt.hour < 12 or 14 <= dt.hour < 18
 
