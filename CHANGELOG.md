@@ -14,23 +14,30 @@
 
 - 参考 Melos 的词源顺序（`Lyricify-Lyrics-Helper`）：**网易云 → QQ音乐 → 酷狗 → LRCLIB**，
   逐家找，按歌名 + 歌手 + 时长挑最贴的版本；前一家给了时长对得上的，就不再往下问。
-- 新增**酷狗**词源：搜歌拿 hash → 搜歌词候选 → 下载 LRC；候选先按歌名 + 歌手选，
-  只有时长明显对不上（差 >5 秒）才在同名同歌手里按时长重挑，同名的 Live / 翻唱不会被误选。
+- 新增**酷狗**词源：搜歌拿 hash → 搜歌词候选 → 优先下载 KRC（逐字）/ 坏了退回 LRC；
+  候选先按歌名 + 歌手选，只有时长明显对不上（差 >5 秒）才在同名同歌手里按时长重挑，
+  同名的 Live / 翻唱不会被误选。
 - 新增 **LRCLIB** 词源（海外曲目多），只接受带时间轴的 `syncedLyrics`。
 - 能识别的播放器从 QQ音乐 / 网易云扩到：**酷狗音乐 / 酷我音乐 / 汽水音乐 / Spotify / Apple Music**
   （读同一套 Windows 媒体会话）。
 - 歌词缓存版本 3 → 4，旧缓存会自动按新词源重抓一次。
+- **逐字高亮开回来了**：`LYRIC_KARAOKE_ON` 默认开；酷狗 KRC 转成带行内字级时间戳的增强 LRC；
+  网易云照旧优先 YRC。只有真拿到逐字数据才按字变蓝 —— 没有了以前「按句匀速推」的假高亮。
+- 修了 `parse_lrc` 把增强 LRC 的行内 `<mm:ss.xx>` 时间戳留在显示文字里的老问题。
 
-- 实测：`E:\CODEX\work\test_lyric_sources.py` 14 项全过 —— 酷狗真实取词（《晴天》《海阔天空》）、
-  回退顺序（前两家失败→酷狗）、短版本会继续问下一家、时长对上即停、LRCLIB 兜底、8 个应用名映射。
+- 实测：`E:\CODEX\work\test_lyric_sources.py` 22 项全过 —— 酷狗真实取词（《晴天》《海阔天空》）
+  并带逐字时间（《晴天》53 行 / 63 组字级时间）、KRC 转换、增强 LRC 去标签、回退顺序、
+  短版本会继续问下一家、时长对上即停、LRCLIB 兜底、8 个应用名映射。
 - 实测：`_kugou_lyric("晴天", "周杰伦", 269)` 取到正确原版（首句「晴天 - 周杰伦」）；一开始只比时长
   挑候选会误中内容为 Live 的条目，改成先保 `_best_song` 选中的候选后修复。
 - 备注：这台机器访问 `lrclib.net` 会超时（海外源），已放在最后兜底 + 8 秒超时；国内源不受影响。
 
 ### 维护者相关（发版 / 仓库，不写进 Release 说明）
 
-- 改的是 `桌宠.py`：`MUSIC_APPS` 扩表、`LYRIC_CACHE_VERSION` 3→4、新增 `_kugou_lyric()` /
-  `_lrclib_lyric()`、`fetch_lyrics()` 改四来源；`_netease_lyric` / `_qq_lyric` 增加 `duration` 形参。
+- 改的是 `桌宠.py`：`MUSIC_APPS` 扩表、`LYRIC_CACHE_VERSION` 3→4、`LYRIC_KARAOKE_ON` 改 True、
+  新增 `_kugou_lyric()`（KRC→增强 LRC，含 `_krc_to_lrc()`）/ `_lrclib_lyric()`、`fetch_lyrics()`
+  改四来源；`_netease_lyric` / `_qq_lyric` 增加 `duration` 形参；`parse_lrc` 去掉行内时间标签；
+  `_lyric_sung_total` 没字级数据时返回 0（不做假高亮）。
 - `ui_console.py`：设置页「放歌时看着」说明文字同步、`APP_VERSION` 1.2.1 → 1.2.2。
 - 回归脚本 `E:\CODEX\work\test_lyric_sources.py`（仓库外）。
 

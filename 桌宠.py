@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import wave
+import zlib
 from array import array
 from datetime import date, datetime, timedelta, timezone
 
@@ -711,7 +712,7 @@ LYRIC_AUTO_LAG_NETEASE = 0.12
 LYRIC_ANIM_SEC = 0.15           # 歌词换句时的过渡动画时长（秒）
 LYRIC_ANIM_MS = 10              # 过渡期间用 100 帧/秒重绘（主时钟在休闲模式只有 25 帧，不够顺）
 BUBBLE_ANIM_SEC = 0.15          # 气泡自己变大/变小也用同样长的过渡（跟着 100 帧/秒的计时器走）
-LYRIC_KARAOKE_ON = False        # 逐字高亮（"唱到哪变蓝到哪"）：主人说不要，先关掉（网易云多数歌也没逐字数据）
+LYRIC_KARAOKE_ON = True         # 逐字高亮（"唱到哪变蓝到哪"）：网易云 YRC / 酷狗 KRC / 增强 LRC 有逐字数据就按字走
 LYRIC_KARAOKE_COLOR = (72, 104, 240)   # 已唱到的那部分的颜色（DeepSeek 蓝）
 
 # 气泡风格（语录 / 余额 / 歌词三种气泡共用一套，在「设置 → 桌宠形象 → 外观」里换）：
@@ -3757,7 +3758,8 @@ def parse_lrc(text):
         stamps = _LRC_TAG.findall(raw)
         if not stamps:
             continue
-        words = _LRC_TAG.sub("", raw).strip()
+        # 增强 LRC 的行内 <mm:ss.xx> 只是逐字时间戳，不能留在显示的歌词文字里
+        words = _LRC_INLINE_RE.sub("", _LRC_TAG.sub("", raw)).strip()
         if not words:
             continue
         if _CREDIT_RE.match(words):
@@ -3952,8 +3954,47 @@ def _qq_lyric(title, artist, duration=0.0):
     return data2.get("lyric") or ""
 
 
+_KRC_LINE_RE = re.compile(r"^\[(\d+),(\d+)\](.*)$")
+_KRC_WORD_RE = re.compile(r"<(\d+),(\d+),(\d+)>")
+
+
+def _krc_time(sec):
+    mm = int(sec // 60)
+    ss = sec - mm * 60
+    return f"[{mm:02d}:{ss:05.2f}]"
+
+
+def _krc_to_lrc(text):
+    """酷狗 KRC → 带行内字级时间戳的增强 LRC。
+
+    KRC 一行是 `[行开始ms,行长ms]<字偏移ms,字时长ms,0>字<...>`（偏移相对行首），
+    转成 `[mm:ss.xx]<mm:ss.xx>字<mm:ss.xx>字…` 交给 parse_word_lyrics 吃。
+    """
+    out = []
+    for raw in (text or "").splitlines():
+        m = _KRC_LINE_RE.match(raw.strip())
+        if not m:
+            continue
+        start_ms = int(m.group(1))
+        body = m.group(3)
+        marks = list(_KRC_WORD_RE.finditer(body))
+        if not marks:
+            continue
+        line = _krc_time(start_ms / 1000.0)
+        for i, mk in enumerate(marks):
+            end = marks[i + 1].start() if i + 1 < len(marks) else len(body)
+            piece = body[mk.end():end]
+            if not piece:
+                continue
+            t = (start_ms + int(mk.group(1))) / 1000.0
+            line += f"<{_krc_time(t)[1:-1]}>{piece}"
+        if "<" in line:
+            out.append(line)
+    return "\n".join(out)
+
+
 def _kugou_lyric(title, artist, duration=0.0):
-    """酷狗音乐：先搜歌拿 hash，再搜歌词候选，下载 LRC（Melos 的词源之一，不用 Key）。"""
+    """酷狗音乐：先搜歌拿 hash，再搜歌词候选，下载 KRC（带逐字）或退回 LRC（Melos 的词源之一，不用 Key）。"""
     q = f"{title} {artist}".strip()
     r = requests.get("http://mobilecdn.kugou.com/api/v3/search/song",
                      params={"format": "json", "keyword": q, "page": 1,
@@ -3989,12 +4030,28 @@ def _kugou_lyric(title, artist, duration=0.0):
             cand = min(close, key=lambda c: abs((float(c.get("duration") or 0) / 1000.0) - duration))
         elif not close:
             cand = min(same, key=lambda c: abs((float(c.get("duration") or 0) / 1000.0) - duration))
-    r3 = requests.get("https://lyrics.kugou.com/download",
-                      params={"ver": 1, "client": "pc", "id": cand.get("id"),
-                              "accesskey": cand.get("accesskey") or "",
-                              "fmt": "lrc", "charset": "utf8"},
-                      headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
-    content = (r3.json() or {}).get("content") or ""
+    def _download(fmt):
+        r3 = requests.get("https://lyrics.kugou.com/download",
+                          params={"ver": 1, "client": "pc", "id": cand.get("id"),
+                                  "accesskey": cand.get("accesskey") or "",
+                                  "fmt": fmt, "charset": "utf8"},
+                          headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
+        return (r3.json() or {}).get("content") or ""
+
+    # 先要 KRC（带逐字时间）：解出来转增强 LRC
+    content = _download("krc")
+    if content:
+        try:
+            raw = base64.b64decode(content)[4:]
+            key = b"@Gaw^2tGQ61-\xce\xd2ni"
+            buf = bytes(b ^ key[i % len(key)] for i, b in enumerate(raw))
+            lrc = _krc_to_lrc(zlib.decompress(buf).decode("utf-8-sig", "ignore"))
+            if lrc:
+                return lrc
+        except Exception:
+            pass
+    # KRC 坏了 / 没有就退回普通 LRC（只有行级时间）
+    content = _download("lrc")
     if not content:
         return ""
     return base64.b64decode(content).decode("utf-8-sig", "ignore")
@@ -5451,8 +5508,9 @@ class PetWindow(QWidget):
     def _lyric_sung_total(self, text, start_sec):
         """这句已经唱到第几个字（可以是小数）。
 
-        有**逐字歌词**（网易云 yrc / 增强 LRC）就按每个字的真实时间算 —— 这样能完全贴合
-        真人演唱（唱歌不是匀速的）；没有就退回"按这句的起止时间匀速推"。
+        有**逐字歌词**（网易云 yrc / 酷狗 KRC 转的增强 LRC）就按每个字的真实时间算 ——
+        这样能完全贴合真人演唱（唱歌不是匀速的）；没有逐字数据就不高亮（以前按句匀速推
+        被主人说一眼假，效果不好）。
         """
         total = max(0, len(text))
         if total == 0:
@@ -5461,7 +5519,7 @@ class PetWindow(QWidget):
         words = self._word_times_for(start_sec)
         if words:
             return max(0.0, min(float(total), sung_chars(words, pos) / max(1, len(words)) * total))
-        return total * self._lyric_progress()
+        return 0.0
 
     @staticmethod
     def _karaoke_split(rows, sung_total):
