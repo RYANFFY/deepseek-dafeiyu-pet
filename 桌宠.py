@@ -6,8 +6,9 @@
 余额挂件特性（对齐 MeteorNOX/DeepSeek-Balance-Whale-Widget, MIT）：
 余额泡泡（余额 / 今日已用）、数字滚动动画、拖拽四边吸附、左吸附整体翻转、
 按压 Q 弹、按键音效、每轮 Codex 对话消耗换算（峰谷定价表取自该项目）
-音乐联动：放 QQ音乐 / 网易云 时读 Windows 媒体会话，把当前歌词挂在气泡里
+音乐联动：放歌时读 Windows 媒体会话（QQ音乐 / 网易云 / 酷狗 等），把当前歌词挂在气泡里
 """
+import base64
 import ctypes
 import contextlib
 import hashlib
@@ -655,8 +656,8 @@ TASK_SOUND_MAX_SEC = 60.0                     # 超过 1 分钟不收（提示�
 TASK_USER_DIR = os.path.join(USER_DIR, "sounds", "task")
 
 
-# ===== 音乐联动（QQ音乐 / 网易云音乐）=====
-# 这两个软件都会把"现在在放什么"登记到 Windows 的媒体会话里（SMTC），
+# ===== 音乐联动（QQ音乐 / 网易云 / 酷狗 / 酷我 / 汽水 / Spotify / Apple Music）=====
+# 这些软件都会把"现在在放什么"登记到 Windows 的媒体会话里（SMTC），
 # 所以不用猜窗口标题，直接读系统媒体会话就能拿到歌名 / 歌手 / 播放状态 / 进度。
 MUSIC_APPS = {
     "qqmusic": "QQ音乐",
@@ -664,6 +665,15 @@ MUSIC_APPS = {
     "cloudmusic": "网易云音乐",
     "netease": "网易云音乐",       # 商店版 / 新版客户端 AUMID 里常写成 Netease.xxx
     "网易云": "网易云音乐",
+    "kugou": "酷狗音乐",
+    "kgmusic": "酷狗音乐",
+    "kuwo": "酷我音乐",
+    "kwmusic": "酷我音乐",
+    "qishui": "汽水音乐",
+    "sodamusic": "汽水音乐",
+    "spotify": "Spotify",
+    "applemusic": "Apple Music",
+    "apple music": "Apple Music",
 }
 MUSIC_POLL_MS = 1500          # 多久看一眼在放什么歌
 # 暂停之后气泡还留着多久（留着才有地方点"继续放"；太久就收起来，别一直挂在那儿）
@@ -906,7 +916,7 @@ def defer_dialog(fn):
     return wrapper
 LYRIC_CACHE_PATH = os.path.join(USER_DIR, "lyrics_cache.json")
 LYRIC_CACHE_MAX = 300         # 歌词缓存最多留多少首
-LYRIC_CACHE_VERSION = 3       # 缓存格式版本：3 = 按播放时长挑版本 + 过滤制作名单（旧缓存自动重抓）
+LYRIC_CACHE_VERSION = 4       # 缓存格式版本：4 = 多了酷狗 / LRCLIB 词源（旧缓存自动重抓）
 
 # 放歌时点它的回嘴（{song} 会替换成《歌名》——歌手）
 MUSIC_CLICK_LINES = [
@@ -3888,7 +3898,7 @@ def _best_song(items, title, artist, name_of, artist_of):
     return best
 
 
-def _netease_lyric(title, artist):
+def _netease_lyric(title, artist, duration=0.0):
     """网易云的公开搜索 + 歌词接口（不需要 Key）。"""
     r = requests.post("https://music.163.com/api/search/get/web",
                       data={"s": f"{title} {artist}".strip(), "type": 1,
@@ -3914,7 +3924,7 @@ def _netease_lyric(title, artist):
     return word or ((data.get("lrc") or {}).get("lyric") or "")
 
 
-def _qq_lyric(title, artist):
+def _qq_lyric(title, artist, duration=0.0):
     """QQ音乐的公开搜索 + 歌词接口（不需要 Key）。"""
     r = requests.get("https://c.y.qq.com/soso/fcgi-bin/client_search_cp",
                      params={"w": f"{title} {artist}".strip(), "format": "json",
@@ -3942,6 +3952,88 @@ def _qq_lyric(title, artist):
     return data2.get("lyric") or ""
 
 
+def _kugou_lyric(title, artist, duration=0.0):
+    """酷狗音乐：先搜歌拿 hash，再搜歌词候选，下载 LRC（Melos 的词源之一，不用 Key）。"""
+    q = f"{title} {artist}".strip()
+    r = requests.get("http://mobilecdn.kugou.com/api/v3/search/song",
+                     params={"format": "json", "keyword": q, "page": 1,
+                             "pagesize": 8, "showtype": 1},
+                     headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
+    info = ((r.json() or {}).get("data") or {}).get("info") or []
+    song = _best_song(info, title, artist,
+                      lambda s: s.get("songname") or s.get("filename"),
+                      lambda s: s.get("singername") or "")
+    if not song:
+        return ""
+    dur_ms = int(song.get("duration") or 0) * 1000
+    r2 = requests.get("https://lyrics.kugou.com/search",
+                      params={"ver": 1, "man": "yes", "client": "pc",
+                              "keyword": q, "duration": dur_ms,
+                              "hash": song.get("hash") or ""},
+                      headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
+    cands = (r2.json() or {}).get("candidates") or []
+    if not cands:
+        return ""
+    cand = _best_song(cands, title, artist,
+                      lambda c: c.get("song"), lambda c: c.get("singer"))
+    if not cand:
+        return ""
+    # 同一首歌在酷狗里也可能有好几个时长版本（原版 / Live / 伴奏），按正在放的时长挑
+    same = [c for c in cands
+            if (c.get("song") or "").strip().lower() == (cand.get("song") or "").strip().lower()
+            and (c.get("singer") or "").strip().lower() == (cand.get("singer") or "").strip().lower()]
+    if duration and duration > 20 and same:
+        close = [c for c in same
+                 if abs((float(c.get("duration") or 0) / 1000.0) - duration) <= 5.0]
+        if close and cand not in close:
+            cand = min(close, key=lambda c: abs((float(c.get("duration") or 0) / 1000.0) - duration))
+        elif not close:
+            cand = min(same, key=lambda c: abs((float(c.get("duration") or 0) / 1000.0) - duration))
+    r3 = requests.get("https://lyrics.kugou.com/download",
+                      params={"ver": 1, "client": "pc", "id": cand.get("id"),
+                              "accesskey": cand.get("accesskey") or "",
+                              "fmt": "lrc", "charset": "utf8"},
+                      headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
+    content = (r3.json() or {}).get("content") or ""
+    if not content:
+        return ""
+    return base64.b64decode(content).decode("utf-8-sig", "ignore")
+
+
+def _lrclib_lyric(title, artist, duration=0.0):
+    """LRCLIB（Melos 的词源之一）：海外曲目多，只要带时间轴的那份。"""
+    params = {"track_name": title}
+    if (artist or "").strip():
+        params["artist_name"] = artist
+    r = requests.get("https://lrclib.net/api/search", params=params,
+                     headers={"User-Agent": "DafeiyuPet/1.2.1 (https://github.com/RYANFFY/deepseek-dafeiyu-pet)"},
+                     timeout=8)
+    items = r.json() if r.ok else []
+    if not isinstance(items, list) or not items:
+        return ""
+    synced = [it for it in items if (it.get("syncedLyrics") or "").strip()]
+    if not synced:
+        return ""
+    item = _best_song(synced, title, artist,
+                      lambda i: i.get("trackName"), lambda i: i.get("artistName"))
+    if not item:
+        return ""
+    if duration and duration > 20:
+        same = [i for i in synced
+                if (i.get("trackName") or "").strip().lower()
+                == (item.get("trackName") or "").strip().lower()
+                and (i.get("artistName") or "").strip().lower()
+                == (item.get("artistName") or "").strip().lower()]
+        if same:
+            close = [i for i in same
+                     if abs(float(i.get("duration") or 0) - duration) <= 5.0]
+            if close and item not in close:
+                item = min(close, key=lambda i: abs(float(i.get("duration") or 0) - duration))
+            elif not close:
+                item = min(same, key=lambda i: abs(float(i.get("duration") or 0) - duration))
+    return (item.get("syncedLyrics") or "").strip()
+
+
 def _lyric_span(text):
     """这份歌词覆盖到第几秒（最后一句的时间戳）。"""
     lines = parse_lrc(text)
@@ -3949,7 +4041,8 @@ def _lyric_span(text):
 
 
 def fetch_lyrics(title, artist, duration=0.0):
-    """联网找歌词：网易云 + QQ音乐 两路都问，挑"和这首歌时长最贴"的那份。
+    """联网找歌词：按 Melos 的主词源顺序（网易云 → QQ音乐 → 酷狗 → LRCLIB）逐家问，
+    挑"和这首歌时长最贴"的那份。
 
     只按"先网易云、失败才问 QQ音乐"的顺序取，会踩到**版本**问题：同一首歌在
     两家库里可能收的是不同长度的版本（实测《Out of touch - ZIK》网易云那份
@@ -3961,9 +4054,9 @@ def fetch_lyrics(title, artist, duration=0.0):
     if not (title or "").strip():
         return ""
     found = []
-    for finder in (_netease_lyric, _qq_lyric):
+    for finder in (_netease_lyric, _qq_lyric, _kugou_lyric, _lrclib_lyric):
         try:
-            lrc = finder(title, artist)
+            lrc = finder(title, artist, duration)
         except Exception:
             continue
         if not (lrc and len(parse_lrc(lrc)) >= 3):

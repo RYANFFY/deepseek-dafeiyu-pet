@@ -57,7 +57,8 @@ except Exception:
 # 2026-10-28 第 60 轮：打包版「重启桌宠」按钮真机炸了（cmd 命令拼错），修完提 1.1.8。
 # 2026-10-28 第 61 轮：销售版（关于页去掉「项目主页 / 反馈提需求」两个按钮）→ 1.1.9。
 # 2026-12-21：关于页加回「项目主页」和「反馈 / 提需求」两颗入口，版本号不变。
-APP_VERSION = "1.2.1"
+# 2026-12-21：歌词接入 Melos 同款多词源（网易云 / QQ音乐 / 酷狗 / LRCLIB）→ 1.2.2。
+APP_VERSION = "1.2.2"
 
 # 最小化动画时长（毫秒）：照着 Windows 那套"往任务栏收"的感觉来
 MINIMIZE_ANIM_MS = 190
@@ -2971,7 +2972,7 @@ class ConsoleWindow(QWidget):
             timer.start()
 
         card = page.card("联动", "播放音乐时的联动", "nav.music")
-        page.row(card, "放歌时看着", "QQ音乐 / 网易云 播放时联动",
+        page.row(card, "放歌时看着", "QQ音乐 / 网易云 / 酷狗 / 酷我 / 汽水 / Spotify / Apple Music 播放时联动",
                  Switch(pet.music_on, pet.set_music_link))
         page.row(card, "显示歌词内容", "关掉只报歌名",
                  Switch(pet.music_lyrics, pet.set_music_lyrics))

@@ -4,6 +4,31 @@
 >   
 > 没说之前的所有改动都算在 **v1.0.9** 这批更新里。
 
+## v1.2.2（2026-12-21：歌词接入 Melos 同款多词源）
+
+主人原话：「能不能把melos这个音乐歌词显示，接到我的桌宠上那个歌词显示，直接弥补了所有」
+
+### 改了什么
+
+- 看了 `Yourkaikai/Melos`（MIT）：它的歌词来自 `Lyricify-Lyrics-Helper`（Apache 2.0），
+  默认词源顺序 **网易云 → QQ音乐 → 网易云搜索 → 酷狗 → 汽水 → LRCLIB**，不注入播放器。
+- 桌宠这边接入的是可搬的四个搜索词源：**网易云 → QQ音乐 → 酷狗 → LRCLIB**（都不用 Key）：
+  逐家问，按歌名 + 歌手 + 时长挑最贴的版本；前一家给的时长对得上就不再往下问。
+- 酷狗：`mobilecdn.kugou.com` 搜歌拿 hash → `lyrics.kugou.com/search` 搜候选 →
+  `lyrics.kugou.com/download`（`fmt=lrc`）下载 LRC。同名同歌手里只在时长差 >5 秒时才重挑，
+  避免把 `晴天 (Live)` 这种错版本选进来。
+- LRCLIB：`/api/search`，只取 `syncedLyrics`；这台机器直连会超时，所以放最后 + 8 秒超时。
+- 能识别的播放器扩到：酷狗音乐 / 酷我音乐 / 汽水音乐 / Spotify / Apple Music。
+- `LYRIC_CACHE_VERSION` 3 → 4，旧缓存会按新词源重抓一遍。
+- 验证：`E:\CODEX\work\test_lyric_sources.py` 14 项全过。
+
+### 还没做 / 等主人定
+
+- Melos 的**翻译 / 双语副行**（`translation`）没有接，桌宠气泡现在是「当前句 + 下一句」，塞不下第三行。
+- 汽水音乐的词源（接口参数多、复杂）没搬；Apple Music / Spotify 只扩了播放器识别，词源靠上面四家。
+- Melos 的逐字歌词没接（桌宠的 `LYRIC_KARAOKE_ON` 本来就是关的，主人之前说不要）。
+- 版本号已提到 1.2.2；还没打包、没发 Release、没动电脑上装的那只。
+
 ## v1.2.1（2026-12-21：峰谷时段按北京时间 + 法定节假日）
 
 主人原话：
