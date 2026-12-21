@@ -40,6 +40,8 @@
   `_lyric_sung_total` 没字级数据时返回 0（不做假高亮）。
 - `ui_console.py`：设置页「放歌时看着」说明文字同步、`APP_VERSION` 1.2.1 → 1.2.2。
 - 回归脚本 `E:\CODEX\work\test_lyric_sources.py`（仓库外）。
+- 已发 v1.2.2 Release（tag `v1.2.2`，资产 `dafeiyu-pet-setup.exe` 269,873,566 字节）；
+  本机从 1.2.1 换装到 1.2.2（先卸旧版，`%APPDATA%\大肥鱼桌宠\` 配置哈希前后一致）。
 
 ## v1.2.1（2026-12-21：峰谷时段按北京时间 + 中国法定节假日）
 
