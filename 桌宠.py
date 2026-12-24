@@ -3858,19 +3858,46 @@ def parse_word_lyrics(text):
 
 
 def sung_chars(words, pos):
-    """逐字时间戳下，pos 秒时这句已经唱到第几个字（可以是小数，按当前字推进）。"""
+    """逐字时间戳下，pos 秒时这句已经唱到第几个字（可以是小数，按当前字推进）。
+
+    字的时间戳是「这个字开始唱」的时刻：t_k 到 t_{k+1} 之间填的是第 k 个字。
+    同一开始时间的一组字（增强 LRC 一个词常共用同一个时间戳）一起按比例填。
+    """
     if not words:
         return 0.0
-    n = 0
-    for _c, t in words:
-        if t <= pos:
-            n += 1
+    n = len(words)
+    i = 0
+    while i < n:
+        t = words[i][1]
+        j = i
+        while j < n and abs(words[j][1] - t) < 1e-6:
+            j += 1
+        if pos < t:
+            return float(i)
+        if j < n:
+            next_t = words[j][1]
+            if pos < next_t:
+                frac = (pos - t) / max(0.05, next_t - t)
+                return float(i) + (j - i) * max(0.0, min(1.0, frac))
         else:
-            nxt_t = max(pos, t)
-            prev_t = words[n - 1][1] if n > 0 else t
-            span = max(0.05, nxt_t - prev_t)
-            return float(n) + max(0.0, min(1.0, (pos - prev_t) / span))
+            # 最后一个字没有下一个时间戳可参照：按 0.5 秒的常见字长填完
+            frac = (pos - t) / 0.5
+            return float(i) + (j - i) * max(0.0, min(1.0, frac))
+        i = j
     return float(n)
+
+
+def karaoke_clip_width(fm, text, n):
+    """逐字高亮：一行里唱到 n 个字（小数）对应的裁剪像素宽度（字内按比例推）。"""
+    if not text or n <= 0:
+        return 0.0
+    n = min(float(len(text)), float(n))
+    full = int(n)
+    frac = n - full
+    w = float(fm.horizontalAdvance(text[:full])) if full > 0 else 0.0
+    if frac > 0.0 and full < len(text):
+        w += fm.horizontalAdvance(text[full:full + 1]) * frac
+    return w
 
 
 def _best_song(items, title, artist, name_of, artist_of):
@@ -5126,8 +5153,9 @@ class PetWindow(QWidget):
         self._bub_h = 0.0                # 气泡当前（动画中）的高
         self._bub_target = (0.0, 0.0)    # 目标宽高（每帧由绘制算出来）
         self._bub_t = None               # 上一帧的时间（用来按真实帧间隔推进动画）
-        self._lyric_timer = QTimer(self)  # 过渡期间专用：100 帧/秒
+        self._lyric_timer = QTimer(self)  # 换句过渡 / 逐字高亮专用：100 帧/秒
         self._lyric_timer.setInterval(LYRIC_ANIM_MS)
+        self._lyric_timer.setTimerType(Qt.TimerType.PreciseTimer)  # 默认 CoarseTimer 会合并/抖动，不利于逐字扫过去
         self._lyric_timer.timeout.connect(self._lyric_anim_step)
         self._lyric_timer.stop()
 
@@ -5523,20 +5551,33 @@ class PetWindow(QWidget):
 
     @staticmethod
     def _karaoke_split(rows, sung_total):
-        """把"已唱到第几个字"摊到每一行上：返回每行已经唱到的字数。"""
+        """把"已唱到第几个字"（可以是小数）摊到每一行上：返回每行已经唱到的字数（小数）。"""
         total = sum(len(r) for r in rows)
         if total <= 0:
-            return [0] * len(rows)
-        sung = int(round(max(0.0, min(float(total), float(sung_total)))))
-        out, used = [], 0
+            return [0.0] * len(rows)
+        sung = max(0.0, min(float(total), float(sung_total)))
+        out, used = [], 0.0
         for r in rows:
-            n = max(0, min(len(r), sung - used))
+            n = max(0.0, min(float(len(r)), sung - used))
             out.append(n)
             used += len(r)
         return out
 
+    def _karaoke_running(self):
+        """逐字高亮现在是不是在走（在放歌 + 有逐字数据 + 气泡可见）。"""
+        try:
+            if not (LYRIC_KARAOKE_ON and self.music_on and self.music_lyrics):
+                return False
+            if not (self._lyric_lines and self._lyric_words):
+                return False
+            if not self.isVisible():
+                return False
+            return bool(self._music_playing())
+        except Exception:
+            return False
+
     def _lyric_anim_step(self):
-        """换句过渡期间专用的一帧：走得比主时钟密（100 帧/秒），所以更顺。"""
+        """歌词专用的一帧：换句过渡 / 逐字高亮期间走 100 帧/秒（只重画气泡方块）。"""
         if self._lyric_anim_t > 0:
             self._lyric_anim_t = max(
                 0.0, self._lyric_anim_t - (LYRIC_ANIM_MS / 1000.0) / max(0.05, LYRIC_ANIM_SEC))
@@ -5547,7 +5588,7 @@ class PetWindow(QWidget):
             self.update()
         bubble_moving = (abs(self._bub_target[0] - self._bub_w) > 0.6
                          or abs(self._bub_target[1] - self._bub_h) > 0.6)
-        if self._lyric_anim_t <= 0 and not bubble_moving:
+        if self._lyric_anim_t <= 0 and not bubble_moving and not self._karaoke_running():
             self._lyric_timer.stop()
 
     def _apply_now_playing(self, info):
@@ -7853,9 +7894,9 @@ class PetWindow(QWidget):
                 x0 = bx + (bw - w_row) / 2
                 p.drawText(QRectF(bx, ty, bw, fm.height()),
                            Qt.AlignmentFlag.AlignCenter, text)
-                n = sung[k] if k < len(sung) else 0
-                if n > 0:                                   # 已唱到的部分：裁剪后重画成高亮色
-                    w_pre = fm.horizontalAdvance(text[:n])
+                n = float(sung[k]) if k < len(sung) else 0.0
+                if n > 0:                                   # 已唱到的部分：裁剪后重画成高亮色（字内按小数平滑推进）
+                    w_pre = karaoke_clip_width(fm, text, n)
                     p.save()
                     p.setClipRect(QRectF(x0, ty, max(1.0, w_pre), fm.height()))
                     p.setPen(QColor(*LYRIC_KARAOKE_COLOR))
@@ -8030,10 +8071,10 @@ class PetWindow(QWidget):
                 self._lyric_prev_h = self._lyric_last_h or 0.0
                 self._lyric_prev_w = self._lyric_last_w or 0.0
                 self._lyric_anim_t = 1.0
-        # 过渡期间（换句动画、或者气泡正在变大变小）换成 100 帧/秒的密帧重绘
+        # 换句过渡 / 逐字高亮 / 气泡正在变大变小 → 100 帧/秒的密帧重绘（只刷气泡方块）
         bubble_moving = (abs(self._bub_target[0] - self._bub_w) > 0.6
                          or abs(self._bub_target[1] - self._bub_h) > 0.6)
-        if (self._lyric_anim_t > 0 or bubble_moving) and not self._lyric_timer.isActive():
+        if (self._lyric_anim_t > 0 or bubble_moving or self._karaoke_running()) and not self._lyric_timer.isActive():
             self._lyric_timer.start()
 
         # 歌词没抓到就自己重试（原来要等切歌才会重抓，主人反馈过"歌词不显示"）
