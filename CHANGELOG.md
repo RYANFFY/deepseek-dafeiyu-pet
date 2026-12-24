@@ -31,7 +31,8 @@
   `_karaoke_split()` 返回小数；新增 `_karaoke_running()`；`_lyric_timer` 设 `Qt.TimerType.PreciseTimer`；
   `tick()` / `_lyric_anim_step()` 的条件把「逐字高亮期间」也算进去。
 - 回归脚本 `E:\CODEX\work\test_karaoke_smooth.py`（仓库外）。
-- `APP_VERSION` 1.2.2 → 1.2.3；还没打包、没发 Release、本机仍是 v1.2.2。
+- `APP_VERSION` 1.2.2 → 1.2.3；已发 v1.2.3 Release（tag `v1.2.3`，资产 `dafeiyu-pet-setup.exe`
+  269,885,851 字节）；本机从 1.2.2 换装到 1.2.3，配置哈希前后一致。
 
 ## v1.2.2（2026-12-21：歌词接入 Melos 同款多词源）
 
